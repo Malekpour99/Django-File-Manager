@@ -1,5 +1,7 @@
 """Content inspection and thumbnail generation, independent of database writes."""
 
+from __future__ import annotations
+
 import io
 import json
 import subprocess
@@ -7,10 +9,15 @@ import tempfile
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 from PIL import Image, UnidentifiedImageError
+
+if TYPE_CHECKING:
+    from accounts.models import User
+    from .models import File, Folder
 
 THUMBNAIL_SIZE = (100, 100)
 IMAGE_FORMATS = {"JPEG", "PNG", "GIF", "BMP", "TIFF"}
@@ -205,3 +212,77 @@ def detect_file_type(value):
         return "image"
     with local_media_path(value) as path:
         return inspect_video(path)
+
+
+# Imports of domain models remain local: model validators also use the media helpers.
+def _require_owner(*, instance: File | Folder, user: User) -> None:
+    from django.core.exceptions import PermissionDenied
+
+    if instance.owner.user_id != user.pk:
+        raise PermissionDenied("This object belongs to another user.")
+
+
+def file_create(
+    *, user: User, file: UploadedFile, folder: Folder | None = None
+) -> File:
+    from django.core.exceptions import ValidationError
+    from accounts.selectors import profile_get
+    from .models import File
+
+    owner = profile_get(user=user)
+    if owner is None:
+        raise ValidationError("User profile does not exist.")
+    if folder is not None:
+        _require_owner(instance=folder, user=user)
+    instance = File(
+        owner=owner, file=file, folder=folder, name=Path(file.name).name, size=file.size
+    )
+    instance.type = instance.choose_file_type()
+    instance.full_clean()
+    instance.save()
+    return instance
+
+
+def file_rename(*, user: User, file: File, name: str) -> File:
+    _require_owner(instance=file, user=user)
+    file.name = name
+    file.full_clean(exclude=["file", "thumbnail"])
+    file.save()
+    return file
+
+
+def file_delete(*, user: User, file: File) -> None:
+    _require_owner(instance=file, user=user)
+    file.delete()
+
+
+def folder_create(
+    *, user: User, name: str, parent_folder: Folder | None = None
+) -> Folder:
+    from django.core.exceptions import ValidationError
+    from accounts.selectors import profile_get
+    from .models import Folder
+
+    owner = profile_get(user=user)
+    if owner is None:
+        raise ValidationError("User profile does not exist.")
+    if parent_folder is not None:
+        _require_owner(instance=parent_folder, user=user)
+    folder = Folder(name=name, owner=owner, parent_folder=parent_folder)
+    # Folder.save() retains the existing duplicate-name suffix behavior.
+    folder.full_clean(validate_unique=False)
+    folder.save()
+    return folder
+
+
+def folder_rename(*, user: User, folder: Folder, name: str) -> Folder:
+    _require_owner(instance=folder, user=user)
+    folder.name = name
+    folder.full_clean(validate_unique=False)
+    folder.save()
+    return folder
+
+
+def folder_delete(*, user: User, folder: Folder) -> None:
+    _require_owner(instance=folder, user=user)
+    folder.delete()
