@@ -1,210 +1,175 @@
-from django.contrib.auth import get_user_model
-from django.shortcuts import get_object_or_404
-from django.core.exceptions import ObjectDoesNotExist
-
-from rest_framework import status
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
+from django.contrib.sites.shortcuts import get_current_site
+from django.core.exceptions import ValidationError as DjangoValidationError
+from rest_framework import serializers, status
+from rest_framework.exceptions import NotFound
 from rest_framework.generics import GenericAPIView, RetrieveUpdateAPIView
-from rest_framework.authtoken.models import Token
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 from rest_framework.authtoken.views import ObtainAuthToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
+from accounts import selectors, services
+from accounts.models import User
+from .utils import token_error_response
 from .serializers import (
-    RegistrationSerializer,
-    CustomAuthTokenSerializer,
-    ChangePasswordSerializer,
-    CustomTokenObtainPairSerializer,
     ActivationResendSerializer,
+    ChangePasswordSerializer,
+    CustomAuthTokenSerializer,
+    CustomTokenObtainPairSerializer,
     ProfileSerializer,
-    ResetPasswordSerializer,
+    RegistrationSerializer,
     ResetPasswordConfirmSerializer,
+    ResetPasswordSerializer,
 )
-from accounts.models import Profile
-from .utils import TokenHandler, EmailSender
 
 
-User = get_user_model()
+def _email_context(request):
+    return {
+        "domain": get_current_site(request).domain,
+        "protocol": "https" if request.is_secure() else "http",
+    }
 
 
-class UserRegistration(GenericAPIView):
-    """Registering new users"""
+class DomainErrorsMixin:
+    def handle_exception(self, exc):
+        if isinstance(exc, DjangoValidationError):
+            detail = (
+                exc.message_dict
+                if hasattr(exc, "message_dict")
+                else {"non_field_errors": exc.messages}
+            )
+            exc = serializers.ValidationError(detail)
+        elif isinstance(exc, services.InvalidAccountToken):
+            return token_error_response(
+                exc, confirmation=getattr(self, "token_confirmation_error", False)
+            )
+        elif isinstance(exc, User.DoesNotExist):
+            exc = NotFound("User not found.")
+        return super().handle_exception(exc)
 
+
+class UserRegistration(DomainErrorsMixin, GenericAPIView):
     serializer_class = RegistrationSerializer
 
     def post(self, request):
-        """Create a new user from provided data"""
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
-        email = serializer.validated_data["email"]
-        data = {"email": email}
-        user_obj = get_object_or_404(User, email=email)
-        EmailSender.send_activation_email(request, user_obj)
-        # Prevention of receiving hashed password in the serializer.data
-        return Response(data, status=status.HTTP_201_CREATED)
+        user = services.user_register(
+            email=serializer.validated_data["email"],
+            password=serializer.validated_data["password"],
+            **_email_context(request),
+        )
+        return Response({"email": user.email}, status=status.HTTP_201_CREATED)
 
 
-class ChangePasswordAPIView(GenericAPIView):
-    """Changing user's password"""
-
+class ChangePasswordAPIView(DomainErrorsMixin, GenericAPIView):
     permission_classes = [IsAuthenticated]
-    model = User
     serializer_class = ChangePasswordSerializer
 
-    def get_object(self, queryset=None):
-        obj = self.request.user
-        return obj
-
     def put(self, request, *args, **kwargs):
-        self.object = self.get_object()
         serializer = self.get_serializer(data=request.data)
-        if serializer.is_valid():
-            # Check old password
-            if not self.object.check_password(serializer.data.get("old_password")):
-                return Response(
-                    {"old_password": ["Wrong password."]},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            # set_password also hashes the password that the user will get
-            self.object.set_password(serializer.data.get("new_password"))
-            self.object.save()
-            return Response(
-                {"details": "password changed successfully"},
-                status=status.HTTP_200_OK,
-            )
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        services.user_password_change(
+            user=request.user,
+            old_password=data["old_password"],
+            new_password=data["new_password"],
+        )
+        return Response({"details": "password changed successfully"})
 
 
-class CustomObtainAuthToken(ObtainAuthToken):
-    """Generate an authentication token for user"""
-
+class CustomObtainAuthToken(DomainErrorsMixin, ObtainAuthToken):
     serializer_class = CustomAuthTokenSerializer
 
     def post(self, request, *args, **kwargs):
-        serializer = self.serializer_class(
-            data=request.data, context={"request": request}
-        )
+        serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.validated_data["user"]
-        token, created = Token.objects.get_or_create(user=user)
+        token = services.auth_token_get_or_create(user=user)
         return Response({"token": token.key, "user_id": user.pk, "email": user.email})
 
 
-class CustomDiscardAuthToken(APIView):
-    """Delete user's existing authentication token"""
-
+class CustomDiscardAuthToken(DomainErrorsMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        try:
-            request.user.auth_token.delete()
+        if services.auth_token_discard(user=request.user):
             return Response(status=status.HTTP_204_NO_CONTENT)
-        except ObjectDoesNotExist:
-            return Response(
-                {"detail": "Token does not exist"}, status=status.HTTP_404_NOT_FOUND
-            )
+        return Response(
+            {"detail": "Token does not exist"}, status=status.HTTP_404_NOT_FOUND
+        )
 
 
-class CustomTokenObtainPairView(TokenObtainPairView):
-    """Obtaining JWT pairs for user"""
-
+class CustomTokenObtainPairView(DomainErrorsMixin, TokenObtainPairView):
     serializer_class = CustomTokenObtainPairSerializer
 
 
-class ActivationAPIView(APIView):
-    """Decoding JWT authentication token and activating user account"""
-
+class ActivationAPIView(DomainErrorsMixin, APIView):
     def get(self, request, token, *args, **kwargs):
-        _, user_id = TokenHandler.Validate_jwt_access_token(token)
-        user_obj = User.objects.get(pk=user_id)
-        if user_obj.is_verified:
-            return Response(
-                {"details": "Your account has already been verified and is active"}
-            )
-        user_obj.is_verified = True
-        user_obj.save()
-        return Response({"details": "Your account has been verified and activated"})
+        activated = services.user_activate(token=token)
+        message = (
+            "Your account has been verified and activated"
+            if activated
+            else "Your account has already been verified and is active"
+        )
+        return Response({"details": message})
 
 
-class ActivationResendAPIView(GenericAPIView):
-    """Resending JWT authentication token for user activation"""
-
+class ActivationResendAPIView(DomainErrorsMixin, GenericAPIView):
     serializer_class = ActivationResendSerializer
 
     def post(self, request, *args, **kwargs):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user_obj = serializer.validated_data["user"]
-        EmailSender.send_activation_email(request, user_obj)
-        return Response(
-            {"details": "Activation link resend was successful"},
-            status=status.HTTP_200_OK,
+        services.activation_email_resend(
+            email=serializer.validated_data["email"], **_email_context(request)
         )
+        return Response({"details": "Activation link resend was successful"})
 
 
-class ProfileAPIView(RetrieveUpdateAPIView):
-    """Getting authenticated user's profile data"""
-
+class ProfileAPIView(DomainErrorsMixin, RetrieveUpdateAPIView):
     permission_classes = [IsAuthenticated]
-    queryset = Profile.objects.all()
     serializer_class = ProfileSerializer
 
     def get_object(self):
-        # Since we only need one object, we override the get_object method instead of get_queryset
-        queryset = self.get_queryset()
-        obj = get_object_or_404(queryset, user=self.request.user)
-        return obj
+        profile = selectors.profile_get(user=self.request.user)
+        if profile is None:
+            raise NotFound()
+        self.check_object_permissions(self.request, profile)
+        return profile
 
-
-class ResetPasswordAPIView(GenericAPIView):
-    """Sending a reset password link to the user by email"""
-
-    serializer_class = ResetPasswordSerializer
-
-    def post(self, request, *args, **kwargs):
-        serializer = self.serializer_class(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        user_obj = serializer.validated_data["user"]
-        if user_obj:
-            EmailSender.send_resetpassword_email(request, user_obj)
-        return Response(
-            {
-                "details": "reset password link was sent to you."
-                # if you didn't receive it, check your email address or spam
-            }
+    def perform_update(self, serializer):
+        serializer.instance = services.profile_update(
+            profile=serializer.instance, data=serializer.validated_data
         )
 
 
-class ResetPasswordValidateAPIView(APIView):
-    """Validating JWT token"""
+class ResetPasswordAPIView(DomainErrorsMixin, GenericAPIView):
+    serializer_class = ResetPasswordSerializer
 
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        services.password_reset_request(
+            email=serializer.validated_data["email"], **_email_context(request)
+        )
+        return Response({"details": "reset password link was sent to you."})
+
+
+class ResetPasswordValidateAPIView(DomainErrorsMixin, APIView):
     def get(self, request, token, *args, **kwargs):
-        valid_token, _ = TokenHandler.Validate_jwt_access_token(token)
-        data = {
-            "token": token,
-            "valid_token": valid_token,
-        }
-        # token can also be saved in the session to be used
-        # then check the valid_token and redirect user to the the password reset form
-        return Response(data, status=status.HTTP_200_OK)
+        services.access_token_user_id(token=token)
+        return Response({"token": token, "valid_token": True})
 
 
-class ResetPasswordConfirmAPIView(GenericAPIView):
-    """Resetting user's password"""
-
+class ResetPasswordConfirmAPIView(DomainErrorsMixin, GenericAPIView):
+    token_confirmation_error = True
     serializer_class = ResetPasswordConfirmSerializer
 
     def post(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        uid = serializer.validated_data.get("uid")
-        user_obj = User.objects.get(pk=uid)
-        # set_password also hashes the password that the user will get
-        user_obj.set_password(serializer.validated_data.get("password"))
-        user_obj.save()
-        return Response(
-            {"details": "Reset password was successful"},
-            status=status.HTTP_200_OK,
-        )
+        data = serializer.validated_data
+        services.user_password_reset(token=data["token"], password=data["password"])
+        return Response({"details": "Reset password was successful"})

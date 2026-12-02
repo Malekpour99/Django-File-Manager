@@ -1,15 +1,20 @@
-from django.conf import settings
-from django.core import exceptions
-from django.contrib.auth import authenticate
-from django.utils.translation import gettext_lazy as _
-from django.contrib.auth.password_validation import validate_password
-
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-import jwt
+from accounts import services
+from accounts.models import Profile, User
 
-from accounts.models import User, Profile
+
+def _service_validation(function, **kwargs):
+    try:
+        return function(**kwargs)
+    except DjangoValidationError as error:
+        detail = (
+            error.message_dict if hasattr(error, "message_dict") else error.messages
+        )
+        raise serializers.ValidationError(detail) from error
 
 
 class RegistrationSerializer(serializers.ModelSerializer):
@@ -18,23 +23,19 @@ class RegistrationSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ["email", "password", "password1"]
+        extra_kwargs = {"password": {"write_only": True}}
 
     def validate(self, attrs):
-        if attrs.get("password") != attrs.get("password1"):
+        if attrs["password"] != attrs["password1"]:
             raise serializers.ValidationError({"detail": "Passwords do not match!"})
-
-        try:
-            validate_password(attrs.get("password"))
-        except exceptions.ValidationError as e:
-            raise serializers.ValidationError({"password": list(e.messages)})
-        return super().validate(attrs)
+        return attrs
 
     def create(self, validated_data):
-        validated_data.pop("password1", None)
-        # since we are using a custom user manager for creating users
-        # we must use that manager for creating users
-        return User.objects.create_user(**validated_data)
-        # return super().create(validated_data)
+        return _service_validation(
+            services.user_create,
+            email=validated_data["email"],
+            password=validated_data["password"],
+        )
 
 
 class ChangePasswordSerializer(serializers.Serializer):
@@ -43,78 +44,50 @@ class ChangePasswordSerializer(serializers.Serializer):
     new_password1 = serializers.CharField(required=True)
 
     def validate(self, attrs):
-        if attrs.get("new_password") != attrs.get("new_password1"):
+        if attrs["new_password"] != attrs["new_password1"]:
             raise serializers.ValidationError({"detail": "Passwords do not match!"})
-
-        try:
-            validate_password(attrs.get("new_password"))
-        except exceptions.ValidationError as e:
-            raise serializers.ValidationError({"new_password": list(e.messages)})
-        return super().validate(attrs)
+        return attrs
 
 
 class CustomAuthTokenSerializer(serializers.Serializer):
-    email = serializers.CharField(label=_("Email"), write_only=True)
+    email = serializers.CharField(write_only=True)
     password = serializers.CharField(
-        label=_("Password"),
-        style={"input_type": "password"},
-        trim_whitespace=False,
-        write_only=True,
+        style={"input_type": "password"}, trim_whitespace=False, write_only=True
     )
-    token = serializers.CharField(label=_("Token"), read_only=True)
+    token = serializers.CharField(read_only=True)
 
     def validate(self, attrs):
-        username = attrs.get("email")
-        password = attrs.get("password")
-
-        if username and password:
-            user = authenticate(
-                request=self.context.get("request"),
-                username=username,
-                password=password,
-            )
-
-            # The authenticate call simply returns None for is_active=False
-            # users. (Assuming the default ModelBackend authentication
-            # backend.)
-            if not user:
-                msg = _("Unable to log in with provided credentials.")
-                raise serializers.ValidationError(msg, code="authorization")
-            if not user.is_verified:
-                raise serializers.ValidationError({"details": "User is not verified."})
-        else:
-            msg = _('Must include "username" and "password".')
-            raise serializers.ValidationError(msg, code="authorization")
-
-        attrs["user"] = user
+        attrs["user"] = _service_validation(
+            services.user_authenticate,
+            email=attrs["email"],
+            password=attrs["password"],
+            request=self.context.get("request"),
+        )
         return attrs
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
-        validated_data = super().validate(attrs)
-        if not self.user.is_verified:
-            raise serializers.ValidationError({"details": "User is not verified."})
-        validated_data["email"] = self.user.email
-        validated_data["user_id"] = self.user.id
-        return validated_data
+        try:
+            return services.jwt_token_pair_create(
+                email=attrs[self.username_field],
+                password=attrs["password"],
+                request=self.context.get("request"),
+            )
+        except DjangoValidationError as error:
+            if getattr(error, "code", None) == "authorization":
+                raise AuthenticationFailed(
+                    "No active account found with the given credentials",
+                    code="no_active_account",
+                ) from error
+            detail = (
+                error.message_dict if hasattr(error, "message_dict") else error.messages
+            )
+            raise serializers.ValidationError(detail) from error
 
 
 class ActivationResendSerializer(serializers.Serializer):
     email = serializers.EmailField(required=True)
-
-    def validate(self, attrs):
-        email = attrs.get("email")
-        try:
-            user_obj = User.objects.get(email=email)
-        except User.DoesNotExist:
-            raise serializers.ValidationError({"detail": "User does not exist"})
-        if user_obj.is_verified:
-            raise serializers.ValidationError(
-                {"detail": "User is already verified and activated"}
-            )
-        attrs["user"] = user_obj
-        return super().validate(attrs)
 
 
 class ProfileSerializer(serializers.ModelSerializer):
@@ -124,16 +97,14 @@ class ProfileSerializer(serializers.ModelSerializer):
         model = Profile
         fields = ["id", "email", "first_name", "last_name", "bio", "image"]
 
+    def update(self, instance, validated_data):
+        return _service_validation(
+            services.profile_update, profile=instance, data=validated_data
+        )
+
 
 class ResetPasswordSerializer(serializers.Serializer):
     email = serializers.EmailField(required=True)
-
-    def validate(self, attrs):
-        email = attrs.get("email")
-        # if email does not exist then user_obj will be None
-        user_obj = User.objects.filter(email__iexact=email).first()
-        attrs["user"] = user_obj
-        return super().validate(attrs)
 
 
 class ResetPasswordConfirmSerializer(serializers.Serializer):
@@ -142,20 +113,6 @@ class ResetPasswordConfirmSerializer(serializers.Serializer):
     confirm_password = serializers.CharField(required=True)
 
     def validate(self, attrs):
-        token = attrs.get("token")
-        try:
-            decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-            user_id = decoded_token.get("user_id", None)
-        except jwt.exceptions.ExpiredSignatureError:
-            raise serializers.ValidationError({"detail": "Token has been expired"})
-        except jwt.exceptions.InvalidSignatureError:
-            raise serializers.ValidationError({"detail": "Token is not valid"})
-        if attrs.get("password") != attrs.get("confirm_password"):
+        if attrs["password"] != attrs["confirm_password"]:
             raise serializers.ValidationError({"detail": "Passwords do not match!"})
-
-        try:
-            validate_password(attrs.get("password"))
-        except exceptions.ValidationError as e:
-            raise serializers.ValidationError({"new_password": list(e.messages)})
-        attrs["uid"] = user_id
-        return super().validate(attrs)
+        return attrs

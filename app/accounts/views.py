@@ -3,7 +3,10 @@ from django.urls import reverse_lazy
 from django.views.generic import FormView
 from django.contrib.auth import login
 
+from django.core.exceptions import ValidationError
+
 from .forms import CustomUserCreationForm
+from . import services
 
 
 class RegisterView(FormView):
@@ -16,7 +19,14 @@ class RegisterView(FormView):
     success_url = reverse_lazy("filemanager:home")
 
     def form_valid(self, form):
-        user = form.save()
+        try:
+            user = services.user_create(
+                email=form.cleaned_data["email"],
+                password=form.cleaned_data["password1"],
+            )
+        except ValidationError as error:
+            form.add_error(None, error.messages)
+            return self.form_invalid(form)
         if user is not None:
             # login user after successful registration
             login(self.request, user)
